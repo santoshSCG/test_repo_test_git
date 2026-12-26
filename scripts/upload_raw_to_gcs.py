@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+# Allowlisted dev project and default snapshot configuration (U1.1).
 DEV_GCP_PROJECT = "dev-gtmserver-lz"
 GCS_PREFIX = "calder_drinks"
 DEFAULT_RUN_ID = "seed42_20261222T195832"
@@ -293,12 +294,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to allowlists.yaml (default: .cg/overlay/allowlists.yaml).",
     )
     parser.add_argument(
-        "--allowed-bucket",
-        action="append",
-        default=[],
-        help="Explicitly allowlisted bucket name (can be repeated; merged with allowlist file).",
-    )
-    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate allowlists, manifest, and local checksums without uploading to GCS.",
@@ -309,7 +304,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     allowed_projects, allowed_buckets = load_allowlist(args.allowlist)
-    combined_buckets = list(allowed_buckets) + list(args.allowed_bucket)
 
     report = upload_snapshot(
         data_dir=args.data_dir,
@@ -317,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         project_id=args.project_id,
         bucket=args.bucket,
         allowed_projects=allowed_projects,
-        allowed_buckets=combined_buckets,
+        allowed_buckets=allowed_buckets,
         dry_run=args.dry_run,
     )
     print(json.dumps(report, indent=2))

@@ -279,3 +279,11 @@ def test_dry_run_validates_and_performs_zero_uploads(tmp_path: Path) -> None:
     assert len(report["files"]) == 9
     assert all(f["uploaded"] is False for f in report["files"])
     assert fake_client.bucket_calls == 0
+
+
+def test_cli_rejects_runtime_allowed_bucket_override() -> None:
+    from scripts.upload_raw_to_gcs import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--bucket", "dev-bucket", "--allowed-bucket", "dev-bucket"])
