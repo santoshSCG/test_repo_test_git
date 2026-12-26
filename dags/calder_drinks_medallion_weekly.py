@@ -12,8 +12,10 @@ Dev-only guardrail (R-10):
 from __future__ import annotations
 
 from datetime import datetime
+import json
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+import re
+from typing import Any, Callable, Iterable, Sequence
 
 # ---------------------------------------------------------------------------
 # Constants & Medallion Topology
@@ -22,14 +24,17 @@ from typing import Any, Iterable, Sequence
 DAG_ID = "calder_drinks_medallion_weekly"
 WEEKLY_SCHEDULE = "0 5 * * 1"
 DEFAULT_RUN_ID = "seed42_20261222T195832"
+DEFAULT_LOCATION = "europe-west2"
 
 DEFAULT_PROJECT_ID = "dev-gtmserver-lz"
+DEFAULT_GCS_BUCKET = "dev-gtmserver-lz-calder-raw"
 DEFAULT_RAW_DATASET = "pg_raw_calder"
 DEFAULT_EVAL_DATASET = "pg_eval_calder"
 DEFAULT_SILVER_DATASET = "pg_silver_calder"
 DEFAULT_GOLD_DATASET = "pg_gold_calder"
 
 ALLOWED_DATASET_PREFIX = "pg_"
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 COMMERCIAL_ENTITIES: tuple[str, ...] = (
     "sku_master",
@@ -54,7 +59,8 @@ ALLOWLISTS_PATH = REPO_ROOT / ".cg" / "overlay" / "allowlists.yaml"
 
 
 # ---------------------------------------------------------------------------
-# Airflow imports with lightweight local fallback for non-Composer pytest runs
+# Airflow imports (fail-closed if Airflow is installed without GCP providers;
+# lightweight local fallback shim only when Airflow itself is absent).
 # ---------------------------------------------------------------------------
 
 try:  # pragma: no cover - exercised in Cloud Composer runtime
@@ -63,16 +69,20 @@ try:  # pragma: no cover - exercised in Cloud Composer runtime
     from airflow.operators.python import PythonOperator
     from airflow.utils.task_group import TaskGroup
 
-    try:
-        from airflow.providers.google.cloud.operators.bigquery import (
-            BigQueryInsertJobOperator,
-        )
-    except ImportError:
-        BigQueryInsertJobOperator = None  # type: ignore[assignment]
-
     AIRFLOW_AVAILABLE = True
 except ImportError:
     AIRFLOW_AVAILABLE = False
+
+if AIRFLOW_AVAILABLE:  # pragma: no cover - fail-closed in Composer
+    from airflow.providers.google.cloud.hooks.gcs import GCSHook
+    from airflow.providers.google.cloud.operators.bigquery import (
+        BigQueryInsertJobOperator,
+    )
+    from airflow.providers.google.cloud.transfers.gcs_to_bigquery import (
+        GCSToBigQueryOperator,
+    )
+else:
+    GCSHook = None  # type: ignore[assignment]
 
     class Param:  # type: ignore[no-redef]
         """Minimal Airflow Param shim for local validation."""
@@ -116,7 +126,7 @@ except ImportError:
                 self.dag.add_task(self)
 
         def set_downstream(self, other: "BaseOperator | TaskGroup | Sequence[Any]") -> Any:
-            targets = _expand_nodes(other)
+            targets = _expand_roots(other)
             for target in targets:
                 self.downstream_task_ids.add(target.task_id)
                 target.upstream_task_ids.add(self.task_id)
@@ -150,7 +160,7 @@ except ImportError:
             task_id: str,
             configuration: dict[str, Any],
             project_id: str,
-            location: str = "US",
+            location: str = DEFAULT_LOCATION,
             **kwargs: Any,
         ) -> None:
             super().__init__(
@@ -161,8 +171,35 @@ except ImportError:
                 **kwargs,
             )
 
+    class GCSToBigQueryOperator(BaseOperator):  # type: ignore[no-redef]
+        """Minimal GCSToBigQueryOperator shim."""
+
+        def __init__(
+            self,
+            task_id: str,
+            bucket: str,
+            source_objects: list[str],
+            destination_project_dataset_table: str,
+            source_format: str = "NEWLINE_DELIMITED_JSON",
+            write_disposition: str = "WRITE_TRUNCATE",
+            autodetect: bool = True,
+            location: str = DEFAULT_LOCATION,
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(
+                task_id=task_id,
+                bucket=bucket,
+                source_objects=source_objects,
+                destination_project_dataset_table=destination_project_dataset_table,
+                source_format=source_format,
+                write_disposition=write_disposition,
+                autodetect=autodetect,
+                location=location,
+                **kwargs,
+            )
+
     class TaskGroup:  # type: ignore[no-redef]
-        """Minimal TaskGroup shim supporting context manager and >> chaining."""
+        """Minimal TaskGroup shim matching Airflow root/leaf >> chaining."""
 
         def __init__(self, group_id: str, tooltip: str = "") -> None:
             self.group_id = group_id
@@ -173,6 +210,20 @@ except ImportError:
         def add(self, task: BaseOperator) -> None:
             self.children[task.task_id] = task
 
+        @property
+        def roots(self) -> list[BaseOperator]:
+            member_ids = set(self.children.keys())
+            return [
+                t for t in self.children.values() if not (t.upstream_task_ids & member_ids)
+            ]
+
+        @property
+        def leaves(self) -> list[BaseOperator]:
+            member_ids = set(self.children.keys())
+            return [
+                t for t in self.children.values() if not (t.downstream_task_ids & member_ids)
+            ]
+
         def __enter__(self) -> "TaskGroup":
             self._prev_group = _ContextStack.current_group
             _ContextStack.current_group = self
@@ -182,10 +233,10 @@ except ImportError:
             _ContextStack.current_group = self._prev_group
 
         def __rshift__(self, other: Any) -> Any:
-            targets = _expand_nodes(other)
-            for child in self.children.values():
+            targets = _expand_roots(other)
+            for leaf in self.leaves:
                 for target in targets:
-                    child.set_downstream(target)
+                    leaf.set_downstream(target)
             return other
 
     class DAG:  # type: ignore[no-redef]
@@ -234,13 +285,13 @@ except ImportError:
             _ContextStack.current_dag = self._prev_dag
 
 
-def _expand_nodes(node: Any) -> list[Any]:
+def _expand_roots(node: Any) -> list[Any]:
     if isinstance(node, TaskGroup):
-        return list(node.children.values())
+        return node.roots
     if isinstance(node, (list, tuple)):
         out: list[Any] = []
         for item in node:
-            out.extend(_expand_nodes(item))
+            out.extend(_expand_roots(item))
         return out
     return [node]
 
@@ -305,14 +356,32 @@ def validate_dev_guardrails(
 
 
 # ---------------------------------------------------------------------------
-# Manifest Validation Helper
+# Manifest Validation (R-02)
 # ---------------------------------------------------------------------------
+
+def validate_run_id(run_id: str) -> str:
+    """Ensure run_id matches ^[A-Za-z0-9_-]+$ to prevent GCS path traversal."""
+    if not isinstance(run_id, str) or not RUN_ID_PATTERN.match(run_id):
+        raise ValueError(
+            f"Invalid run_id={run_id!r}: must match {RUN_ID_PATTERN.pattern!r}."
+        )
+    return run_id
+
 
 def validate_manifest_payload(
     manifest: dict[str, Any],
     expected_entities: Sequence[str] = ALL_ENTITIES,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Validate that a run manifest lists all 8 required entities."""
+    """Validate that a run manifest matches expected_run_id and lists all 8 entities."""
+    if expected_run_id is not None:
+        manifest_run_id = manifest.get("run_id")
+        if manifest_run_id != expected_run_id:
+            raise ValueError(
+                f"Manifest run_id mismatch: expected {expected_run_id!r}, "
+                f"got {manifest_run_id!r}."
+            )
+
     entities = manifest.get("entities")
     if isinstance(entities, dict):
         present = set(entities.keys())
@@ -328,38 +397,109 @@ def validate_manifest_payload(
     if missing:
         raise ValueError(f"Manifest missing required entities: {missing}")
 
-    return {"validated_entities": sorted(present), "entity_count": len(present)}
-
-
-def validate_manifest_task(run_id: str = DEFAULT_RUN_ID, **context: Any) -> dict[str, Any]:
-    """Airflow task callable for validating _manifests/run_id=<run_id>/_manifest.json."""
-    params = context.get("params") or {}
-    effective_run_id = params.get("run_id", run_id)
-    manifest_uri = f"_manifests/run_id={effective_run_id}/_manifest.json"
     return {
-        "run_id": effective_run_id,
-        "manifest_uri": manifest_uri,
-        "expected_entities": list(ALL_ENTITIES),
+        "run_id": manifest.get("run_id"),
+        "validated_entities": sorted(present),
+        "entity_count": len(present),
     }
 
 
+def validate_manifest_task(
+    run_id: str = DEFAULT_RUN_ID,
+    gcs_bucket: str = DEFAULT_GCS_BUCKET,
+    manifest_reader: Callable[[str, str], str | bytes] | None = None,
+    **context: Any,
+) -> dict[str, Any]:
+    """Read and validate calder_drinks/_manifests/run_id=<run_id>/_manifest.json."""
+    params = context.get("params") or {}
+    effective_run_id = validate_run_id(params.get("run_id", run_id))
+    manifest_object = f"calder_drinks/_manifests/run_id={effective_run_id}/_manifest.json"
+
+    if manifest_reader is not None:
+        raw_content = manifest_reader(gcs_bucket, manifest_object)
+    elif GCSHook is not None:  # pragma: no cover - exercised in Composer
+        hook = GCSHook()
+        raw_content = hook.download(bucket_name=gcs_bucket, object_name=manifest_object)
+    else:
+        raise RuntimeError(
+            "GCSHook is unavailable outside Cloud Composer and no manifest_reader was provided."
+        )
+
+    if isinstance(raw_content, bytes):
+        raw_content = raw_content.decode("utf-8")
+
+    payload = json.loads(raw_content)
+    result = validate_manifest_payload(payload, expected_run_id=effective_run_id)
+    result["manifest_uri"] = f"gs://{gcs_bucket}/{manifest_object}"
+    return result
+
+
 # ---------------------------------------------------------------------------
-# BigQuery Task Builder
+# SQL Template Rendering & BigQuery / GCS Task Builders (R-02, R-03)
 # ---------------------------------------------------------------------------
+
+def render_sql_template(sql_path: str, template_vars: dict[str, str]) -> str:
+    """Read a SQL template from disk (relative to REPO_ROOT) and render placeholders.
+
+    Replaces ``{{ key }}`` and ``{{ key | default('...') }}`` for static identifiers
+    so no unresolved placeholders remain in rendered SQL. For downstream S3-S5 SQL
+    files that do not yet exist on disk, returns a documented placeholder SQL string.
+    """
+    full_path = REPO_ROOT / sql_path
+    if not full_path.is_file():
+        return f"-- Pending SQL asset: {sql_path}\nSELECT 1;"
+
+    sql_text = full_path.read_text(encoding="utf-8")
+    for key, value in template_vars.items():
+        pattern = re.compile(
+            r"\{\{\s*" + re.escape(key) + r"(?:\s*\|\s*default\([^)]*\))?\s*\}\}"
+        )
+        sql_text = pattern.sub(value, sql_text)
+    return sql_text
+
+
+def _make_gcs_stage_task(
+    task_id: str,
+    entity: str,
+    gcs_bucket: str,
+    project_id: str,
+    target_dataset: str,
+) -> GCSToBigQueryOperator:
+    """Create a GCSToBigQueryOperator staging task (WRITE_TRUNCATE, europe-west2)."""
+    source_object = f"calder_drinks/{entity}/run_id={{{{ params.run_id }}}}/part-0000.json"
+    destination_table = f"{project_id}.{target_dataset}._stg_{entity}"
+    task = GCSToBigQueryOperator(
+        task_id=task_id,
+        bucket=gcs_bucket,
+        source_objects=[source_object],
+        destination_project_dataset_table=destination_table,
+        source_format="NEWLINE_DELIMITED_JSON",
+        write_disposition="WRITE_TRUNCATE",
+        autodetect=True,
+        location=DEFAULT_LOCATION,
+    )
+    task.entity = entity
+    task.target_dataset = target_dataset
+    task.target_table = f"{target_dataset}._stg_{entity}"
+    return task
+
 
 def _make_bq_sql_task(
     task_id: str,
     sql_path: str,
     project_id: str,
     target_dataset: str,
+    template_vars: dict[str, str],
     target_table: str | None = None,
     entity: str | None = None,
-) -> Any:
-    """Create a BigQueryInsertJobOperator (or PythonOperator fallback) for a SQL script."""
+) -> BigQueryInsertJobOperator:
+    """Create a BigQueryInsertJobOperator with rendered SQL and NAMED parameters."""
+    rendered_sql = render_sql_template(sql_path, template_vars)
     query_config: dict[str, Any] = {
         "query": {
-            "query": sql_path,
+            "query": rendered_sql,
             "useLegacySql": False,
+            "parameterMode": "NAMED",
             "queryParameters": [
                 {
                     "name": "run_id",
@@ -373,27 +513,16 @@ def _make_bq_sql_task(
             "target_dataset": target_dataset,
         },
     }
-    metadata = {
-        "sql_path": sql_path,
-        "project_id": project_id,
-        "target_dataset": target_dataset,
-        "target_table": target_table,
-        "entity": entity,
-    }
-    if BigQueryInsertJobOperator is not None:
-        task = BigQueryInsertJobOperator(
-            task_id=task_id,
-            project_id=project_id,
-            configuration=query_config,
-        )
-    else:
-        task = PythonOperator(
-            task_id=task_id,
-            python_callable=lambda **kwargs: metadata,
-            op_kwargs=metadata,
-        )
-    for key, value in metadata.items():
-        setattr(task, key, value)
+    task = BigQueryInsertJobOperator(
+        task_id=task_id,
+        project_id=project_id,
+        location=DEFAULT_LOCATION,
+        configuration=query_config,
+    )
+    task.sql_path = sql_path
+    task.target_dataset = target_dataset
+    task.target_table = target_table
+    task.entity = entity
     return task
 
 
@@ -403,6 +532,7 @@ def _make_bq_sql_task(
 
 def build_dag(
     project_id: str = DEFAULT_PROJECT_ID,
+    gcs_bucket: str = DEFAULT_GCS_BUCKET,
     raw_dataset: str = DEFAULT_RAW_DATASET,
     eval_dataset: str = DEFAULT_EVAL_DATASET,
     silver_dataset: str = DEFAULT_SILVER_DATASET,
@@ -416,6 +546,15 @@ def build_dag(
         datasets=(raw_dataset, eval_dataset, silver_dataset, gold_dataset),
         allowlists_path=allowlists_path,
     )
+    validate_run_id(default_run_id)
+
+    base_template_vars = {
+        "project_id": project_id,
+        "raw_dataset": raw_dataset,
+        "eval_dataset": eval_dataset,
+        "silver_dataset": silver_dataset,
+        "gold_dataset": gold_dataset,
+    }
 
     with DAG(
         dag_id=DAG_ID,
@@ -427,7 +566,7 @@ def build_dag(
             "run_id": Param(
                 default=default_run_id,
                 type="string",
-                description="Deterministic pipeline run_id matching _manifests/run_id=<run_id>/_manifest.json",
+                description="Deterministic pipeline run_id matching calder_drinks/_manifests/run_id=<run_id>/_manifest.json",
             ),
         },
         default_args={
@@ -441,38 +580,65 @@ def build_dag(
         validate_manifest = PythonOperator(
             task_id="validate_manifest",
             python_callable=validate_manifest_task,
-            op_kwargs={"run_id": default_run_id},
-            manifest_path_template="_manifests/run_id={{ params.run_id }}/_manifest.json",
-            expected_entities=ALL_ENTITIES,
+            op_kwargs={"run_id": default_run_id, "gcs_bucket": gcs_bucket},
         )
+        validate_manifest.manifest_path_template = (
+            "calder_drinks/_manifests/run_id={{ params.run_id }}/_manifest.json"
+        )
+        validate_manifest.expected_entities = ALL_ENTITIES
 
-        with TaskGroup(group_id="load_raw", tooltip="Load 7 commercial entities + isolated ground_truth") as load_raw:
+        with TaskGroup(
+            group_id="load_raw",
+            tooltip="Stage from GCS and atomically load 7 commercial entities + isolated ground_truth",
+        ) as load_raw:
             for entity in COMMERCIAL_ENTITIES:
-                _make_bq_sql_task(
-                    task_id=f"load_raw_{entity}",
+                stage_task = _make_gcs_stage_task(
+                    task_id=f"stage_{entity}",
+                    entity=entity,
+                    gcs_bucket=gcs_bucket,
+                    project_id=project_id,
+                    target_dataset=raw_dataset,
+                )
+                load_task = _make_bq_sql_task(
+                    task_id=f"load_{entity}",
                     sql_path="sql/raw/load_raw_entity.sql",
                     project_id=project_id,
                     target_dataset=raw_dataset,
+                    template_vars={**base_template_vars, "entity": entity},
                     target_table=f"{raw_dataset}.raw_{entity}",
                     entity=entity,
                 )
+                stage_task >> load_task
 
-            _make_bq_sql_task(
-                task_id=f"load_raw_{GROUND_TRUTH_ENTITY}",
+            stage_gt = _make_gcs_stage_task(
+                task_id=f"stage_{GROUND_TRUTH_ENTITY}",
+                entity=GROUND_TRUTH_ENTITY,
+                gcs_bucket=gcs_bucket,
+                project_id=project_id,
+                target_dataset=eval_dataset,
+            )
+            load_gt = _make_bq_sql_task(
+                task_id=f"load_{GROUND_TRUTH_ENTITY}",
                 sql_path="sql/raw/load_ground_truth_eval.sql",
                 project_id=project_id,
                 target_dataset=eval_dataset,
+                template_vars={**base_template_vars, "entity": GROUND_TRUTH_ENTITY},
                 target_table=f"{eval_dataset}.raw_{GROUND_TRUTH_ENTITY}",
                 entity=GROUND_TRUTH_ENTITY,
             )
+            stage_gt >> load_gt
 
-        with TaskGroup(group_id="build_silver", tooltip="Build 7 commercial Silver models (no ground_truth)") as build_silver:
+        with TaskGroup(
+            group_id="build_silver",
+            tooltip="Build 7 commercial Silver models (no ground_truth)",
+        ) as build_silver:
             for entity in COMMERCIAL_ENTITIES:
                 _make_bq_sql_task(
                     task_id=f"silver_{entity}",
                     sql_path=f"sql/silver/{entity}.sql",
                     project_id=project_id,
                     target_dataset=silver_dataset,
+                    template_vars={**base_template_vars, "entity": entity},
                     target_table=f"{silver_dataset}.{entity}",
                     entity=entity,
                 )
@@ -482,17 +648,22 @@ def build_dag(
             sql_path="sql/dq/silver_dq_checks.sql",
             project_id=project_id,
             target_dataset=silver_dataset,
+            template_vars=base_template_vars,
             target_table=None,
             entity=None,
         )
 
-        with TaskGroup(group_id="build_gold", tooltip="Build 2 Gold analytical models") as build_gold:
+        with TaskGroup(
+            group_id="build_gold",
+            tooltip="Build 2 Gold analytical models",
+        ) as build_gold:
             for model in GOLD_MODELS:
                 _make_bq_sql_task(
                     task_id=f"gold_{model}",
                     sql_path=f"sql/gold/{model}.sql",
                     project_id=project_id,
                     target_dataset=gold_dataset,
+                    template_vars={**base_template_vars, "entity": model},
                     target_table=f"{gold_dataset}.{model}",
                     entity=model,
                 )
@@ -502,6 +673,7 @@ def build_dag(
             sql_path="sql/dq/reconcile_raw_silver_gold.sql",
             project_id=project_id,
             target_dataset=gold_dataset,
+            template_vars=base_template_vars,
             target_table=None,
             entity=None,
         )
