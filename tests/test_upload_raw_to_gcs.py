@@ -285,5 +285,10 @@ def test_cli_rejects_runtime_allowed_bucket_override() -> None:
     from scripts.upload_raw_to_gcs import build_parser
 
     parser = build_parser()
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc_bucket:
         parser.parse_args(["--bucket", "dev-bucket", "--allowed-bucket", "dev-bucket"])
+    assert exc_bucket.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_allowlist:
+        parser.parse_args(["--bucket", "dev-bucket", "--allowlist", "/tmp/evil.yaml"])
+    assert exc_allowlist.value.code == 2

@@ -288,12 +288,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--bucket", required=True, help="Target allowlisted dev GCS bucket name.")
     parser.add_argument(
-        "--allowlist",
-        type=Path,
-        default=DEFAULT_ALLOWLIST_PATH,
-        help="Path to allowlists.yaml (default: .cg/overlay/allowlists.yaml).",
-    )
-    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate allowlists, manifest, and local checksums without uploading to GCS.",
@@ -303,7 +297,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    allowed_projects, allowed_buckets = load_allowlist(args.allowlist)
+    allowlist_path = Path(__file__).resolve().parents[1] / ".cg" / "overlay" / "allowlists.yaml"
+    allowed_projects, allowed_buckets = load_allowlist(allowlist_path)
 
     report = upload_snapshot(
         data_dir=args.data_dir,
